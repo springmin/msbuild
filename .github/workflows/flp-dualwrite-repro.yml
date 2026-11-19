@@ -1,0 +1,51 @@
+name: flp-dualwrite-repro
+
+# Repro for "FileLogger deadlocks when another process appends to the same
+# log file". Uses the shipped SDK so it exercises MSBuild as users get it.
+on:
+  workflow_dispatch:
+  push:
+    branches: [flp-fail-fast]
+
+permissions:
+  contents: read
+
+jobs:
+  dual-write:
+    name: dual-write (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+      - name: dual-write vs single-writer
+        shell: bash
+        run: |
+          set -u
+          work="$RUNNER_TEMP/flp"; rm -rf "$work"; mkdir -p "$work"; cd "$work"
+          cat > t.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup><TargetFramework>net11.0</TargetFramework></PropertyGroup>
+          </Project>
+          EOF
+          echo 'class C { static void Main() {} }' > C.cs
+          dotnet restore -v:q >/dev/null 2>&1 || true
+
+          rm -rf bin
+          : > dual.log
+          dotnet build --no-restore -noconlog "-flp:logfile=$work/dual.log;verbosity=minimal" >> "$work/dual.log" 2>&1 &
+          pid=$!
+          for _i in $(seq 1 24); do sleep 5; kill -0 $pid 2>/dev/null || break; done
+          if kill -0 $pid 2>/dev/null; then kill -9 $pid 2>/dev/null || true; dual=hang; else wait $pid; dual=rc$?; fi
+
+          rm -rf bin
+          : > single.log
+          timeout -s KILL 120 dotnet build --no-restore -noconlog "-flp:logfile=$work/single.log;verbosity=minimal" >/dev/null 2>&1 && single=ok || single=fail
+
+          echo "dual-write=$dual single-writer=$single"
+          { echo "dual-write=$dual single-writer=$single"; } >> "$GITHUB_STEP_SUMMARY"
